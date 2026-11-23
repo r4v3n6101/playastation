@@ -91,7 +91,7 @@ impl Bus {
 
     // Inlined because RAM/BIOS hot paths are needed for caller
     #[inline(always)]
-    pub(crate) fn load<const N: usize>(&mut self, paddr: u32) -> [u8; N] {
+    pub(crate) fn load<const N: usize>(&mut self, paddr: u32) -> Option<[u8; N]> {
         let mut buf = [0; N];
 
         // Aligned access is faster due to check of `start` only
@@ -103,7 +103,7 @@ impl Bus {
                     ptr::copy_nonoverlapping(self.ram.as_ptr().byte_add(addr), buf.as_mut_ptr(), N);
                 }
 
-                return buf;
+                return Some(buf);
             } else if BIOS.contains(&paddr) {
                 // SAFETY: same as above
                 unsafe {
@@ -115,7 +115,7 @@ impl Bus {
                     );
                 }
 
-                return buf;
+                return Some(buf);
             } else if SCRATCHPAD.contains(&paddr) {
                 // SAFETY: same as above
                 unsafe {
@@ -127,13 +127,11 @@ impl Bus {
                     );
                 }
 
-                return buf;
+                return Some(buf);
             }
         }
 
-        self.load_slow_path::<N>(&mut buf, paddr);
-
-        buf
+        self.load_mmio(&mut buf, paddr).then_some(buf)
     }
 
     // Inlining: same as above
@@ -168,130 +166,119 @@ impl Bus {
             }
         }
 
-        self.store_slow_path(paddr, value);
+        self.store_mmio(paddr, value);
     }
 
     #[cold]
     #[inline(never)]
-    fn load_slow_path<const N: usize>(&mut self, buf: &mut [u8], paddr: u32) {
-        let mmio_span = tracing::trace_span!(
-            target: "bus.mmio",
-            "load",
-            paddr=%format_args!("{paddr:#X}")
-        );
+    #[tracing::instrument(
+        target = "bus.mmio",
+        level = "DEBUG",
+        "load",
+        skip_all,
+        fields(paddr=%format_args!("{paddr:#X}"))
+    )]
+    fn load_mmio(&mut self, buf: &mut [u8], paddr: u32) -> bool {
         match region_of(paddr) {
             Region::Joy => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - JOY_BUS.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "joy bus read");
                 self.joy_bus.read_mmio(buf, mmio_addr);
             }
             Region::Int => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - INT_CTRL.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "int ctrl read");
                 self.int_ctrl.read_mmio(buf, mmio_addr);
             }
             Region::Dma => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - DMA_CTRL.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "dma ctrl read");
                 self.dma_ctrl.read_mmio(buf, mmio_addr);
             }
             Region::Timer => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - TIMER_CTRL.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "timer ctrl read");
                 self.timer_ctrl.read_mmio(buf, mmio_addr);
             }
             Region::CdRom => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - CDROM.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "cdrom read");
                 self.cdrom.read_mmio(buf, mmio_addr);
             }
             Region::Gpu => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - GPU.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "gpu read");
                 self.gpu.read_mmio(buf, mmio_addr);
             }
             Region::Spu => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - SPU.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "spu read");
                 self.spu.read_mmio(buf, mmio_addr);
             }
             Region::HwRegs => {
-                let _guard = mmio_span.enter();
                 tracing::trace!("HW regs touched");
             }
             // Unaligned access is not implemented and *probably* not used anywhere
             Region::Ram => unimplemented!(),
             Region::Bios => unimplemented!(),
             Region::Scratchpad => unimplemented!(),
-            Region::Expansion1 | Region::Expansion2 | Region::Unmapped => {}
+            Region::Expansion1 | Region::Expansion2 => {}
+            Region::Unmapped => return false,
         }
+        true
     }
 
     #[cold]
     #[inline(never)]
-    fn store_slow_path<const N: usize>(&mut self, paddr: u32, value: [u8; N]) {
-        let mmio_span = tracing::trace_span!(
-            target: "bus.mmio",
-            "store",
-            paddr=%format_args!("{paddr:#X}"),
-            ?value
-        );
+    #[tracing::instrument(
+        target = "bus.mmio",
+        level = "DEBUG",
+        "store",
+        skip_all,
+        fields(paddr=%format_args!("{paddr:#X}"))
+    )]
+    fn store_mmio<const N: usize>(&mut self, paddr: u32, value: [u8; N]) {
         match region_of(paddr) {
             Region::Joy => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - JOY_BUS.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "joy bus write");
                 self.joy_bus.write_mmio(mmio_addr, &value);
             }
             Region::Int => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - INT_CTRL.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "int ctrl write");
                 self.int_ctrl.write_mmio(mmio_addr, &value);
             }
             Region::Dma => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - DMA_CTRL.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "dma ctrl write");
                 self.dma_ctrl
                     .write_mmio(&mut self.int_ctrl, mmio_addr, &value);
             }
             Region::Timer => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - TIMER_CTRL.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "timer ctrl write");
                 self.timer_ctrl
                     .write_mmio(&mut self.scheduler, mmio_addr, &value);
             }
             Region::CdRom => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - CDROM.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "cdrom write");
                 self.cdrom
                     .write_mmio(&mut self.scheduler, &mut self.int_ctrl, mmio_addr, &value);
             }
             Region::Gpu => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - GPU.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "gpu write");
                 self.gpu
                     .write_mmio(&mut self.scheduler, &mut self.int_ctrl, mmio_addr, &value);
             }
             Region::Spu => {
-                let _guard = mmio_span.enter();
                 let mmio_addr = paddr - SPU.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "spu write");
                 self.spu.write_mmio(mmio_addr, &value);
             }
             Region::HwRegs => {
-                let _guard = mmio_span.enter();
                 tracing::trace!("HW regs touched");
             }
             // Unaligned access is not implemented and *probably* not used anywhere
