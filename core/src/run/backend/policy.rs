@@ -19,6 +19,9 @@ pub enum ExecutionMode {
     /// Compile on first use and fall back to the decoded block when needed.
     #[cfg(feature = "jit")]
     Jit,
+    /// Use the same native code but return to the dispatcher after each block.
+    #[cfg(feature = "jit")]
+    JitUnlinked,
 }
 
 /// Keep cold code in the interpreter and compile frequently invoked blocks.

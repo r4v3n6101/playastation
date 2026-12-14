@@ -5,6 +5,7 @@ use cranelift_codegen::ir::{
     condcodes::IntCC,
     types::{I8, I32, I64},
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 
 use super::{CodeBlock, ExecutionResult, Runtime, memory};
@@ -29,9 +30,10 @@ struct Emitter<'a, 'b> {
     target: Option<Value>,
     loaded: Option<u8>,
     cycles: i64,
+    host: CallConv,
 }
 
-pub(super) fn block(b: &mut FunctionBuilder<'_>, block: &CodeBlock) -> Option<()> {
+pub(super) fn block(b: &mut FunctionBuilder<'_>, block: &CodeBlock, host: CallConv) -> Option<()> {
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
@@ -48,6 +50,7 @@ pub(super) fn block(b: &mut FunctionBuilder<'_>, block: &CodeBlock) -> Option<()
         target: None,
         loaded: None,
         cycles: 0,
+        host,
     };
     for (i, op) in block.ops.iter().enumerate() {
         let ins = (*op).ok()?;
@@ -62,8 +65,8 @@ pub(super) fn block(b: &mut FunctionBuilder<'_>, block: &CodeBlock) -> Option<()
         .target
         .unwrap_or_else(|| emit.b.ins().iadd_imm_s(start, block.ops.len() as i64 * 4));
     emit.b.ins().store(TRUSTED, next, cpu, PC);
-    emit.charge_cycles();
-    emit.b.ins().return_(&[]);
+    let elapsed = emit.charge_cycles();
+    emit.link(elapsed);
     Some(())
 }
 
@@ -76,7 +79,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn charge_cycles(&mut self) {
+    fn charge_cycles(&mut self) -> Value {
         let ptr = self.b.func.signature.params[0].value_type;
         let result = self.b.ins().load(
             ptr,
@@ -91,6 +94,40 @@ impl Emitter<'_, '_> {
         let max = self.b.ins().iconst(I64, -1);
         let new = self.b.ins().select(carry, max, sum);
         self.b.ins().store(TRUSTED, new, result, offset);
+        new
+    }
+
+    fn link(&mut self, elapsed: Value) {
+        let b = &mut self.b;
+        let check = b.create_block();
+        let jump = b.create_block();
+        let done = b.create_block();
+        let limit = b.ins().load(
+            I64,
+            TRUSTED,
+            self.runtime,
+            offset_of!(Runtime, limit) as i32,
+        );
+        let remaining = b.ins().icmp(IntCC::UnsignedLessThan, elapsed, limit);
+        b.ins().brif(remaining, check, &[], done, &[]);
+
+        b.switch_to_block(check);
+        let ptr = b.func.signature.params[0].value_type;
+        let args = [self.cpu, self.bus, self.runtime];
+        let mut host = Signature::new(self.host);
+        host.params.extend([AbiParam::new(ptr); 3]);
+        host.returns.push(AbiParam::new(ptr));
+        let sig = b.import_signature(host);
+        let resolve = b.ins().iconst(ptr, super::next_block as *const () as i64);
+        let call = b.ins().call_indirect(sig, resolve, &args);
+        let entry = b.inst_results(call)[0];
+        b.ins().brif(entry, jump, &[], done, &[]);
+
+        b.switch_to_block(jump);
+        let tail = b.import_signature(b.func.signature.clone());
+        b.ins().return_call_indirect(tail, entry, &args);
+        b.switch_to_block(done);
+        b.ins().return_(&[]);
     }
 
     // Read operands first. A write to the same GPR overrides the delayed load.
@@ -309,7 +346,7 @@ impl Emitter<'_, '_> {
         let addr = b.ins().iadd_imm_s(base, i64::from(imm));
         let rt = b.ins().iconst(I32, i64::from(rt));
         let ptr = b.func.signature.params[0].value_type;
-        let mut sig = Signature::new(b.func.signature.call_conv);
+        let mut sig = Signature::new(self.host);
         sig.params.extend([AbiParam::new(ptr); 3]);
         sig.params.extend([AbiParam::new(I32); 2]);
         sig.returns.push(AbiParam::new(I32));

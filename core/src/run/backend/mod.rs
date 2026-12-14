@@ -9,6 +9,8 @@ use crate::{
 };
 
 #[cfg(feature = "jit")]
+pub use jit::JitStats;
+#[cfg(feature = "jit")]
 pub use policy::JitPolicy;
 pub use policy::{DefaultPolicy, ExecutionMode, ExecutionPolicy, PolicyContext};
 
@@ -71,6 +73,7 @@ impl CpuEngine {
             cycles_elapsed: 0,
             stop_reason: StopReason::UnitEnded,
         };
+        let mut selected = None;
 
         while result.cycles_elapsed < budget {
             if cpu.refresh_interrupt_pending(bus) {
@@ -79,8 +82,7 @@ impl CpuEngine {
             }
 
             let before = result.cycles_elapsed;
-            let remaining = budget - result.cycles_elapsed;
-            self.run_unit(&mut result, cpu, bus, remaining);
+            self.run_unit(&mut result, cpu, bus, budget, &mut selected);
             Self::catch_bios_hook(&mut result, cpu);
 
             if let StopReason::UnitEnded = result.stop_reason {
@@ -104,6 +106,7 @@ impl CpuEngine {
         cpu: &mut Cpu,
         bus: &mut Bus,
         budget: SystemTime,
+        selected: &mut Option<ExecutionMode>,
     ) {
         #[cfg(feature = "jit")]
         if self.compiler.as_ref().is_some_and(|jit| jit.is_full()) {
@@ -111,9 +114,11 @@ impl CpuEngine {
         }
 
         let block = self.cache.get(cpu);
-        let mode = self.policy.select(PolicyContext {
-            budget,
-            hits: block.as_ref().map_or(0, |block| block.hits()),
+        let mode = selected.take().unwrap_or_else(|| {
+            self.policy.select(PolicyContext {
+                budget: budget - result.cycles_elapsed,
+                hits: block.as_ref().map_or(0, |block| block.hits()),
+            })
         });
 
         if mode == ExecutionMode::Interpreter {
@@ -121,17 +126,27 @@ impl CpuEngine {
             return;
         }
 
-        let block = block.unwrap_or_else(|| {
+        let block = if let Some(block) = block {
+            block
+        } else {
             let TranslationResult::PhysAddr(paddr) = cpu.mmu.translate_addr(cpu.pc) else {
-                panic!("non-executable memory");
+                return interpreter::run_single(result, cpu, bus, &mut self.cache);
             };
             let ops = decoder::fetch_and_decode_block(cpu, bus, BLOCK_DECODER_LIMIT);
             self.cache.insert(paddr, cache::CodeBlock::new(ops))
-        });
+        };
         block.record_hit();
 
         #[cfg(feature = "jit")]
-        if mode == ExecutionMode::Jit && self.run_jit(result, cpu, bus, &block) {
+        if matches!(mode, ExecutionMode::Jit | ExecutionMode::JitUnlinked)
+            && let Some(entry) = self.native_entry(cpu, &block)
+        {
+            let limit = if mode == ExecutionMode::Jit {
+                budget
+            } else {
+                0
+            };
+            *selected = self.run_jit(result, cpu, bus, block, entry, limit);
             return;
         }
         interpreter::run_block(result, cpu, bus, &mut self.cache, &block);

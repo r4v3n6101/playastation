@@ -118,6 +118,14 @@ module between calls. The engine also resets it at 8192 functions or 16 MiB
 of emitted instructions, whichever comes first. Executable mappings can take
 more space due to host page alignment.
 
+With `ExecutionMode::Jit`, a compiled block can tail-call another compiled
+block. Each exit remembers up to two destinations via weak references. A
+cache miss or a cold target returns to the dispatcher. Between blocks the
+engine still checks the cycle budget, BIOS hooks, interrupts and the policy.
+`ExecutionMode::JitUnlinked` disables chaining for comparisons using the same
+machine code. Inspect `console.jit_stats()` for module size, entries from Rust
+and tail calls since the last full reset.
+
 `Disc::read_sector()` operates on `RawSector`, a complete 2352-byte CD sector, including its 12-byte synchronization prefix. `Disc::tracks()` describes the disc TOC: each track's mode, INDEX 01 LBA, and preceding INDEX 00 pregap. It defaults to one Mode 2 data track for plain BIN images.
 
 `formats::cue::CueSheet::parse()` parses CUE text without filesystem access or `std`. It supports BINARY files with AUDIO, MODE1/2352, and MODE2/2352 tracks, shared or separate BIN files, INDEX 00/01, PREGAP, and POSTGAP. It returns file-relative indexes. `interfaces::disc::cue::CueDisc::from_cue()` validates the BIN sizes and track boundaries and resolves these indexes into disc LBAs. Sources implement `interfaces::disc::cue::DiscSource` to expose their byte length and read raw sectors at byte offsets; filesystem access stays in the frontend. CUE sources must also implement `Clone`: each track holds its own source handle, and the desktop frontend holds the same mutex across the seek and read on the shared file. Track numbers must run consecutively from 01, with at most 99 tracks.

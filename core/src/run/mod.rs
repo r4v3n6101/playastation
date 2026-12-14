@@ -1,12 +1,12 @@
 use alloc::{boxed::Box, string::String};
 use core::mem;
 
-#[cfg(feature = "jit")]
-pub use backend::JitPolicy;
 pub use backend::{
     CpuEngine, DefaultPolicy, ExecutionMode, ExecutionPolicy, ExecutionResult, PolicyContext,
     StopReason,
 };
+#[cfg(feature = "jit")]
+pub use backend::{JitPolicy, JitStats};
 
 use crate::{
     SystemTime,
@@ -28,6 +28,11 @@ pub struct Console {
 }
 
 impl Console {
+    #[cfg(feature = "jit")]
+    pub fn jit_stats(&self) -> JitStats {
+        self.engine.jit_stats()
+    }
+
     pub fn set_exec_policy(&mut self, new: impl ExecutionPolicy + 'static) {
         self.engine.policy = Box::new(new);
     }

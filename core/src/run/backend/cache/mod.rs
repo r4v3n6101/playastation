@@ -24,7 +24,7 @@ pub struct CodeBlock {
     pub ops: Vec<Result<Instruction, Exception>>,
     hits: Cell<u64>,
     #[cfg(feature = "jit")]
-    pub native: core::cell::OnceCell<Option<super::jit::CompiledBlock>>,
+    pub native: super::jit::NativeCode,
 }
 
 impl CodeBlock {
@@ -48,6 +48,31 @@ impl CodeBlock {
 
 pub struct CodeBlockHandle {
     inner: Rc<block::Cached<CodeBlock>>,
+}
+
+/// Links never keep a destination alive. Only the cache and the single
+/// currently executing block hold strong references during execution.
+#[cfg(feature = "jit")]
+pub(super) struct BlockLink {
+    pc: u32,
+    target: alloc::rc::Weak<block::Cached<CodeBlock>>,
+}
+
+#[cfg(feature = "jit")]
+impl BlockLink {
+    pub fn new(pc: u32, target: &CodeBlockHandle) -> Self {
+        Self {
+            pc,
+            target: Rc::downgrade(&target.inner),
+        }
+    }
+
+    pub fn resolve(&self, pc: u32) -> Option<CodeBlockHandle> {
+        if self.pc != pc {
+            return None;
+        }
+        self.target.upgrade().map(|inner| CodeBlockHandle { inner })
+    }
 }
 
 impl block::CacheEntry for CodeBlock {

@@ -61,7 +61,7 @@ pub(super) extern "C" fn store<const N: usize>(
     retire(cpu, PendingLoad::default());
     runtime.result.cycles_elapsed = runtime.result.cycles_elapsed.saturating_add(2);
     if let TranslationResult::PhysAddr(paddr) = cpu.mmu.translate_addr(addr)
-        && runtime.cache.invalidate_block(paddr, runtime.active)
+        && runtime.cache.invalidate_block(paddr, &runtime.active)
     {
         cpu.pc = cpu.pc.wrapping_add(4);
         return 1;

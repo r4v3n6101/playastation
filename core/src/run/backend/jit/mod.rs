@@ -1,18 +1,29 @@
 //! Native code belongs to the engine. A cache entry only holds the result of
 //! compiling one decoded block, including a negative result for unsupported ops.
 use alloc::boxed::Box;
-use core::mem;
+use core::{
+    cell::{OnceCell, RefCell},
+    mem, ptr,
+};
 
-use cranelift_codegen::ir::{AbiParam, UserFuncName};
+use cranelift_codegen::{
+    ir::{AbiParam, InstBuilder, Signature, UserFuncName},
+    isa::CallConv,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Module, ModuleResult, default_libcall_names};
 
-use crate::machine::{cpu::Cpu, interconnect::bus::Bus};
-
 use super::{
-    CpuEngine, ExecutionResult,
-    cache::{CodeBlock, CodeBlockHandle, CodeCache},
+    CpuEngine, ExecutionMode, ExecutionPolicy, ExecutionResult, PolicyContext, StopReason,
+    cache::{BlockLink, CodeBlock, CodeBlockHandle, CodeCache},
+};
+use crate::{
+    SystemTime,
+    machine::{
+        cpu::{Cpu, Exception},
+        interconnect::bus::Bus,
+    },
 };
 
 mod emit;
@@ -21,50 +32,167 @@ mod memory;
 const MAX_BLOCKS: usize = 8192;
 const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
 
-type Invoke = unsafe extern "C" fn(&mut Cpu, &mut Bus, &mut Runtime<'_>);
+/// Counters for the current executable module, reset on full invalidation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitStats {
+    pub compiled_blocks: usize,
+    /// Generated instructions, excluding page padding and the entry trampoline.
+    pub code_bytes: usize,
+    pub dispatcher_entries: u64,
+    pub tail_calls: u64,
+}
+
+// Only the entry trampoline has a C ABI. Compiled blocks call each other
+// using Cranelift's Tail convention, which is not ABI-compatible with Rust.
+type Invoke = unsafe extern "C" fn(&mut Cpu, &mut Bus, &mut Runtime<'_>, Entry);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(super) struct Entry(*const u8);
+
+pub(super) type NativeCode = OnceCell<Option<Box<CompiledBlock>>>;
 
 pub(super) struct CompiledBlock {
-    invoke: Invoke,
+    entry: Entry,
+    exits: RefCell<[Option<BlockLink>; 2]>,
 }
 
 struct Runtime<'a> {
     result: &'a mut ExecutionResult,
     cache: &'a mut CodeCache,
-    active: &'a CodeBlockHandle,
+    active: CodeBlockHandle,
+    policy: &'a mut dyn ExecutionPolicy,
+    stats: &'a mut JitStats,
+    limit: SystemTime,
+    selected: Option<ExecutionMode>,
+}
+
+impl CodeBlock {
+    fn compiled(&self) -> Option<&CompiledBlock> {
+        self.native.get()?.as_deref()
+    }
+}
+
+impl CompiledBlock {
+    fn successor(&self, cache: &CodeCache, cpu: &Cpu) -> Option<CodeBlockHandle> {
+        let mut exits = self.exits.borrow_mut();
+        if let Some(target) = exits.iter().flatten().find_map(|link| link.resolve(cpu.pc)) {
+            return Some(target);
+        }
+        let target = cache.get(cpu)?;
+        target.compiled()?;
+        // Two destinations cover both arms of a conditional branch. Indirect
+        // jumps can replace either slot, always guarded by the actual PC.
+        exits.swap(0, 1);
+        exits[0] = Some(BlockLink::new(cpu.pc, &target));
+        Some(target)
+    }
+}
+
+fn clean_entry(cpu: &Cpu) -> bool {
+    cpu.pending_jump.is_none()
+        && cpu.pending_load.dest == 0
+        && cpu.pending_load.value == 0
+        && cpu.gpr[0] == 0
+}
+
+// Called only on normal completion, with budget left for another whole block.
+// A null pointer returns to the dispatcher. Never compile from the native stack.
+extern "C" fn next_block(cpu: &mut Cpu, bus: &mut Bus, runtime: &mut Runtime<'_>) -> *const u8 {
+    runtime
+        .follow(cpu, bus)
+        .map_or(ptr::null(), |entry| entry.0)
+}
+
+impl Runtime<'_> {
+    fn follow(&mut self, cpu: &mut Cpu, bus: &mut Bus) -> Option<Entry> {
+        CpuEngine::catch_bios_hook(self.result, cpu);
+        if !matches!(self.result.stop_reason, StopReason::UnitEnded) || !clean_entry(cpu) {
+            return None;
+        }
+        let target = self.active.compiled()?.successor(self.cache, cpu)?;
+        if cpu.refresh_interrupt_pending(bus) {
+            self.result.stop_reason = StopReason::Exception(Exception::Interrupt);
+            return None;
+        }
+        let mode = self.policy.select(PolicyContext {
+            budget: self.limit - self.result.cycles_elapsed,
+            hits: target.hits(),
+        });
+        if mode != ExecutionMode::Jit {
+            // A stateful policy must only be consulted once per guest block.
+            self.selected = Some(mode);
+            return None;
+        }
+        target.record_hit();
+        self.stats.tail_calls += 1;
+        let entry = target.compiled()?.entry;
+        self.active = target;
+        Some(entry)
+    }
 }
 
 pub(super) struct Compiler {
     module: Option<JITModule>,
-    blocks: usize,
-    bytes: usize,
+    invoke: Invoke,
+    stats: JitStats,
 }
 
 impl Compiler {
     fn new() -> ModuleResult<Self> {
         let builder = JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())?;
+        let mut module = JITModule::new(builder);
+        let config = module.target_config();
+        let mut sig = module.make_signature();
+        sig.params.extend([AbiParam::new(config.pointer_type()); 4]);
+        let id = module.declare_anonymous_function(&sig)?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, id.as_u32());
+        let mut frontend = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
+        let start = b.create_block();
+        b.append_block_params_for_function_params(start);
+        b.switch_to_block(start);
+        let [cpu, bus, runtime, entry] = *b.block_params(start) else {
+            unreachable!()
+        };
+        let sig = b.import_signature(Self::block_signature(&module));
+        b.ins().call_indirect(sig, entry, &[cpu, bus, runtime]);
+        b.ins().return_(&[]);
+        b.seal_all_blocks();
+        b.finalize(config);
+        module.define_function(id, &mut ctx)?;
+        module.finalize_definitions()?;
+        // SAFETY: this trampoline has the platform ABI with four pointer arguments.
+        let invoke =
+            unsafe { mem::transmute::<*const u8, Invoke>(module.get_finalized_function(id)) };
         Ok(Self {
-            module: Some(JITModule::new(builder)),
-            blocks: 0,
-            bytes: 0,
+            module: Some(module),
+            invoke,
+            stats: JitStats::default(),
         })
     }
 
-    pub(super) fn is_full(&self) -> bool {
-        self.blocks >= MAX_BLOCKS || self.bytes >= MAX_CODE_BYTES
+    fn block_signature(module: &JITModule) -> Signature {
+        let mut sig = Signature::new(CallConv::Tail);
+        sig.params
+            .extend([AbiParam::new(module.target_config().pointer_type()); 3]);
+        sig
     }
 
-    fn compile(&mut self, block: &CodeBlock) -> ModuleResult<Option<CompiledBlock>> {
+    pub(super) fn is_full(&self) -> bool {
+        self.stats.compiled_blocks >= MAX_BLOCKS || self.stats.code_bytes >= MAX_CODE_BYTES
+    }
+
+    fn compile(&mut self, block: &CodeBlock) -> ModuleResult<Option<Box<CompiledBlock>>> {
         let module = self.module.as_mut().unwrap();
         let config = module.target_config();
         let mut ctx = module.make_context();
-        ctx.func
-            .signature
-            .params
-            .extend([AbiParam::new(config.pointer_type()); 3]);
-
+        ctx.func.signature = Self::block_signature(module);
         let mut frontend = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
-        if emit::block(&mut b, block).is_none() {
+        if emit::block(&mut b, block, config.default_call_conv).is_none() {
             return Ok(None);
         }
         b.seal_all_blocks();
@@ -74,12 +202,12 @@ impl Compiler {
         ctx.func.name = UserFuncName::user(0, id.as_u32());
         module.define_function(id, &mut ctx)?;
         module.finalize_definitions()?;
-        self.blocks += 1;
-        self.bytes += ctx.compiled_code().unwrap().code_buffer().len();
-        let entry = module.get_finalized_function(id);
-        // SAFETY: emit::block uses the host C ABI with three pointer arguments.
-        let invoke = unsafe { mem::transmute::<*const u8, Invoke>(entry) };
-        Ok(Some(CompiledBlock { invoke }))
+        self.stats.compiled_blocks += 1;
+        self.stats.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
+        Ok(Some(Box::new(CompiledBlock {
+            entry: Entry(module.get_finalized_function(id)),
+            exits: RefCell::default(),
+        })))
     }
 }
 
@@ -92,23 +220,17 @@ impl Drop for Compiler {
 }
 
 impl CpuEngine {
-    pub(super) fn run_jit(
-        &mut self,
-        result: &mut ExecutionResult,
-        cpu: &mut Cpu,
-        bus: &mut Bus,
-        block: &CodeBlockHandle,
-    ) -> bool {
-        // The native entry assumes a clean pipeline. The cached interpreter
-        // also handles entry in the middle of a load or branch delay.
-        if cpu.pending_jump.is_some()
-            || cpu.pending_load.dest != 0
-            || cpu.pending_load.value != 0
-            || cpu.gpr[0] != 0
-        {
-            return false;
+    pub fn jit_stats(&self) -> JitStats {
+        self.compiler
+            .as_ref()
+            .map_or_else(JitStats::default, |jit| jit.stats)
+    }
+
+    pub(super) fn native_entry(&mut self, cpu: &Cpu, block: &CodeBlock) -> Option<Entry> {
+        if !clean_entry(cpu) {
+            return None;
         }
-        let Some(native) = block.native.get_or_init(|| {
+        let native = block.native.get_or_init(|| {
             let compiler = match &mut self.compiler {
                 Some(compiler) => compiler,
                 None => self.compiler.insert(Box::new(Compiler::new().ok()?)),
@@ -120,19 +242,34 @@ impl CpuEngine {
                     None
                 }
             }
-        }) else {
-            return false;
-        };
+        });
+        native.as_ref().map(|code| code.entry)
+    }
 
+    pub(super) fn run_jit(
+        &mut self,
+        result: &mut ExecutionResult,
+        cpu: &mut Cpu,
+        bus: &mut Bus,
+        active: CodeBlockHandle,
+        entry: Entry,
+        limit: SystemTime,
+    ) -> Option<ExecutionMode> {
+        let compiler = self.compiler.as_mut().unwrap();
+        compiler.stats.dispatcher_entries += 1;
         let mut runtime = Runtime {
             result,
             cache: &mut self.cache,
-            active: block,
+            active,
+            policy: &mut *self.policy,
+            limit,
+            selected: None,
+            stats: &mut compiler.stats,
         };
-        // SAFETY: the handle pins this block even if a store evicts its entry.
+        // SAFETY: the handle pins the active block even if a store evicts it.
         // No callback can reset the engine or free its executable memory.
-        unsafe { (native.invoke)(cpu, bus, &mut runtime) };
-        true
+        unsafe { (compiler.invoke)(cpu, bus, &mut runtime, entry) };
+        runtime.selected
     }
 }
 
@@ -185,7 +322,7 @@ mod tests {
         assert_eq!(engine.run_for(&mut cpu, &mut bus, 24).cycles_elapsed, 24);
         assert_eq!(cpu.gpr[8], 5);
         assert_eq!(engine.cache.get(&cpu).unwrap().hits(), 5);
-        assert_eq!(engine.compiler.as_ref().unwrap().blocks, 1);
+        assert_eq!(engine.jit_stats().compiled_blocks, 1);
         engine.cache_invalidate_all();
         assert!(engine.cache.get(&cpu).is_none());
         assert!(engine.compiler.is_none());
@@ -203,7 +340,7 @@ mod tests {
             assert_eq!(cpu.pc, pc);
             assert_eq!(cpu.gpr[8], pc + 8);
         }
-        assert_eq!(engine.compiler.as_ref().unwrap().blocks, 1);
+        assert_eq!(engine.jit_stats().compiled_blocks, 1);
     }
 
     #[test]
@@ -218,7 +355,7 @@ mod tests {
         cpu.gpr[9] = 0x2508_0007;
         let start = cpu;
         assert_eq!(engine.run_for(&mut cpu, &mut bus, 1).cycles_elapsed, 3);
-        assert_eq!(engine.compiler.as_ref().unwrap().blocks, 1);
+        assert_eq!(engine.jit_stats().compiled_blocks, 1);
         assert!(engine.cache.get(&start).is_none());
         assert_eq!((cpu.pc, cpu.gpr[8]), (PC + 4, 0));
         engine.run_for(&mut cpu, &mut bus, 1);
@@ -248,7 +385,7 @@ mod tests {
             }
             let a = native.run_for(&mut cpu, &mut bus, 1);
             let b = cached.run_for(&mut expected, &mut reference, 1);
-            assert_eq!(native.compiler.as_ref().unwrap().blocks, 1);
+            assert_eq!(native.jit_stats().compiled_blocks, 1);
             assert_eq!(a.stop_reason, b.stop_reason);
             assert_eq!(a.cycles_elapsed, b.cycles_elapsed);
             assert_eq!(cpu.gpr, expected.gpr);
@@ -261,6 +398,112 @@ mod tests {
             assert!(cpu.pending_jump.is_none());
             assert!(bus.ram == reference.ram);
         }
+    }
+
+    #[test]
+    fn tail_calls_run_a_long_cycle_with_one_entry_per_cold_block() {
+        let (mut engine, mut cpu, mut bus) = fixture(&[0x0800_4400, 0x2508_0001]);
+        write(&mut bus, PC + 0x1000, &[0x0800_4000, 0x2529_0001]);
+        let first = cpu;
+        let result = engine.run_for(&mut cpu, &mut bus, 1_000_001);
+        assert_eq!(result.cycles_elapsed, 1_000_002);
+        assert_eq!(result.stop_reason, StopReason::UnitEnded);
+        assert_eq!(cpu.pc, PC + 0x1000);
+        assert_eq!((cpu.gpr[8], cpu.gpr[9]), (250_001, 250_000));
+        assert_eq!(engine.cache.get(&first).unwrap().hits(), 250_001);
+        assert_eq!(engine.cache.get(&cpu).unwrap().hits(), 250_000);
+        assert_eq!(engine.jit_stats().dispatcher_entries, 2);
+        assert_eq!(engine.jit_stats().tail_calls, 499_999);
+
+        engine.policy = Box::new(ExecutionMode::JitUnlinked);
+        engine.run_for(&mut cpu, &mut bus, 32);
+        assert_eq!(engine.jit_stats().dispatcher_entries, 18);
+        assert_eq!(engine.jit_stats().tail_calls, 499_999);
+    }
+
+    #[test]
+    fn unmapped_indirect_target_reports_a_guest_fetch_exception() {
+        let (mut engine, mut cpu, mut bus) = fixture(&[JR_RA, 0]);
+        cpu.gpr[31] = 0xc000_0000;
+        let result = engine.run_for(&mut cpu, &mut bus, 16);
+        assert_eq!(result.cycles_elapsed, 3);
+        assert_eq!(
+            result.stop_reason,
+            StopReason::Exception(Exception::InstructionBus {
+                bad_vaddr: 0xc000_0000,
+            })
+        );
+    }
+
+    #[test]
+    fn linked_store_evicts_the_original_caller_and_cannot_reenter_it() {
+        let (mut engine, mut cpu, mut bus) = fixture(&[0x0800_4400, 0x2508_0001]);
+        write(&mut bus, PC + 0x1000, &[0xaca9_0004, 0x0800_4000, 0]);
+        cpu.gpr[5] = 0x8000_2000;
+        cpu.gpr[9] = 0x2508_0009;
+        engine.run_for(&mut cpu, &mut bus, 14);
+        assert_eq!((cpu.pc, cpu.gpr[8]), (PC, 2));
+        assert!(engine.jit_stats().tail_calls > 0);
+
+        cpu.gpr[5] = PC + RAM_SIZE as u32;
+        engine.run_for(&mut cpu, &mut bus, 9);
+        assert_eq!((cpu.pc, cpu.gpr[8]), (PC + 0x1000, 12));
+        assert_eq!(engine.jit_stats().compiled_blocks, 3);
+    }
+
+    #[test]
+    fn stateful_policy_can_leave_a_chain_without_double_selection() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+        struct Switch(Rc<Cell<u32>>);
+        impl ExecutionPolicy for Switch {
+            fn select(&mut self, _: PolicyContext) -> ExecutionMode {
+                self.0.update(|n| n + 1);
+                if self.0.get() == 2 {
+                    ExecutionMode::Interpreter
+                } else {
+                    ExecutionMode::Jit
+                }
+            }
+        }
+        let (mut engine, mut cpu, mut bus) = fixture(&[0x1000_ffff, 0x2508_0001]);
+        let calls = Rc::new(Cell::new(0));
+        engine.policy = Box::new(Switch(calls.clone()));
+        assert_eq!(engine.run_for(&mut cpu, &mut bus, 3).cycles_elapsed, 3);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(cpu.pc, PC + 4);
+        assert_eq!(cpu.pending_jump.unwrap().target(), PC);
+    }
+
+    #[test]
+    fn linked_destinations_still_observe_bios_hooks_and_irqs() {
+        use crate::machine::{cpu::Cop0, devices::int::InterruptFlags};
+        let (mut engine, mut cpu, mut bus) = fixture(&[0xaca9_0000, JR_RA, 0]);
+        let hook = 0x8003_0000;
+        write(&mut bus, hook, &[0x0800_c000, 0]); // already compiled target
+        cpu.pc = hook;
+        engine.run_for(&mut cpu, &mut bus, 1);
+        cpu.pc = PC;
+        cpu.gpr[31] = hook;
+        cpu.gpr[5] = 0x1f80_1074; // I_MASK
+        let result = engine.run_for(&mut cpu, &mut bus, 32);
+        assert_eq!(
+            (result.cycles_elapsed, result.stop_reason),
+            (5, StopReason::ExeLoad)
+        );
+
+        cpu.pc = PC;
+        cpu.gpr[31] = PC;
+        cpu.gpr[9] = 1;
+        cpu.cop0.regs[Cop0::STATUS_IDX] = 0x401;
+        bus.int_ctrl.raise(InterruptFlags::VBLANK);
+        let result = engine.run_for(&mut cpu, &mut bus, 32);
+        assert_eq!(result.cycles_elapsed, 5);
+        assert_eq!(
+            result.stop_reason,
+            StopReason::Exception(Exception::Interrupt)
+        );
+        assert_eq!(engine.jit_stats().tail_calls, 0);
     }
 
     #[test]
