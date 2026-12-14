@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use crate::{
     SystemTime,
     machine::{
-        cpu::{Cpu, Exception, TranslationResult},
+        cpu::{Cpu, Exception},
         interconnect::bus::Bus,
     },
 };
@@ -20,8 +20,6 @@ mod interpreter;
 #[cfg(feature = "jit")]
 mod jit;
 mod policy;
-
-const BLOCK_DECODER_LIMIT: usize = 1024;
 
 pub struct ExecutionResult {
     pub cycles_elapsed: SystemTime,
@@ -128,12 +126,11 @@ impl CpuEngine {
 
         let block = if let Some(block) = block {
             block
-        } else {
-            let TranslationResult::PhysAddr(paddr) = cpu.mmu.translate_addr(cpu.pc) else {
-                return interpreter::run_single(result, cpu, bus, &mut self.cache);
-            };
-            let ops = decoder::fetch_and_decode_block(cpu, bus, BLOCK_DECODER_LIMIT);
+        } else if let Some(paddr) = cache::cacheable_pc(cpu) {
+            let ops = decoder::fetch_and_decode_block(cpu, bus, cache::MAX_BLOCK_LEN);
             self.cache.insert(paddr, cache::CodeBlock::new(ops))
+        } else {
+            return interpreter::run_single(result, cpu, bus, &mut self.cache);
         };
         block.record_hit();
 
@@ -157,6 +154,28 @@ impl CpuEngine {
             result.stop_reason = StopReason::ExeLoad;
         } else if (cpu.pc == 0xA0 && cpu.gpr[9] == 0x3C) || (cpu.pc == 0xB0 && cpu.gpr[9] == 0x3D) {
             result.stop_reason = StopReason::Print(cpu.gpr[4] as u8 as char);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratchpad_code_is_fetched_live() {
+        let mut bus = Bus::default();
+        let mut cpu = Cpu::default();
+        let mut engine = CpuEngine {
+            policy: Box::new(ExecutionMode::CachedInterpreter),
+            ..CpuEngine::default()
+        };
+        for value in [1, 7] {
+            cpu.pc = 0x1f80_0000;
+            let addiu = 0x2408_0000u32 | value;
+            bus.scratchpad[..4].copy_from_slice(&addiu.to_le_bytes());
+            assert_eq!(engine.run_for(&mut cpu, &mut bus, 1).cycles_elapsed, 1);
+            assert_eq!(cpu.gpr[8], value);
         }
     }
 }

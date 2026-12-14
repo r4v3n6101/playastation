@@ -10,7 +10,7 @@ pub const RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 512 * 1024;
 
 /// RAM takes 8MiB, but 3 others are mirrors to the first 2MiB
-const RAM: Range<u32> = 0x0000_0000..0x0080_0000;
+pub(crate) const RAM: Range<u32> = 0x0000_0000..0x0080_0000;
 const EXPANSION1: Range<u32> = 0x1F00_0000..0x1F80_0000;
 const SCRATCHPAD: Range<u32> = 0x1F80_0000..0x1F80_0400;
 const HW_REGS: Range<u32> = 0x1F80_1000..0x1F80_2000;

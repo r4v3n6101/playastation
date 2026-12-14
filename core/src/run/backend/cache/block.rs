@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 
 use crate::machine::{
     cpu::{Cpu, TranslationResult},
-    interconnect::{RAM_SIZE, Region, region_of},
+    interconnect::{RAM, RAM_SIZE},
 };
 
 use super::{PAGE_SIZE, RAM_PAGES, index::BlockIndex};
@@ -42,7 +42,7 @@ impl<T> PagedCache<T> {
 
     /// Returns `true` if entry is invalidated
     pub fn invalidate(&mut self, paddr: u32, cached: Option<&Cached<T>>) -> bool {
-        if let Region::Ram = region_of(paddr) {
+        if RAM.contains(&paddr) {
             let page = ram_offset(paddr) / PAGE_SIZE;
             while let Some(phys_pc) = self.pages[page].pop() {
                 if let Some(block) = self.by_pc.remove(phys_pc) {
@@ -66,7 +66,7 @@ impl<T> PagedCache<T> {
             return None;
         };
 
-        let phys_pc = maybe_cut_ram_mirrors(phys_pc);
+        let phys_pc = block_key(phys_pc);
         self.by_pc.get(phys_pc).map(Rc::clone)
     }
 
@@ -85,7 +85,7 @@ where
     T: CacheEntry,
 {
     pub fn insert(&mut self, phys_pc: u32, entry: T) -> Rc<Cached<T>> {
-        let phys_pc = maybe_cut_ram_mirrors(phys_pc);
+        let phys_pc = block_key(phys_pc);
 
         let pages = pages_for_block(phys_pc, entry.num_of_ops());
         let block = Rc::new(Cached { entry, pages });
@@ -105,9 +105,11 @@ where
 fn pages_for_block(phys_pc: u32, num_ops: usize) -> SmallVec<[usize; 2]> {
     let mut pages = SmallVec::new();
 
-    if num_ops != 0 && region_of(phys_pc) == Region::Ram {
+    if num_ops != 0 && RAM.contains(&phys_pc) {
         let first_page = ram_offset(phys_pc) / PAGE_SIZE;
-        let byte_len = num_ops.saturating_mul(size_of::<u32>());
+        let byte_len = num_ops
+            .saturating_mul(size_of::<u32>())
+            .min((RAM.end - phys_pc) as usize);
         let page_offset = phys_pc as usize & (PAGE_SIZE - 1);
         let page_count = page_offset
             .saturating_add(byte_len)
@@ -127,8 +129,10 @@ fn ram_offset(paddr: u32) -> usize {
     paddr as usize & (RAM_SIZE - 1)
 }
 
-fn maybe_cut_ram_mirrors(paddr: u32) -> u32 {
-    if let Region::Ram = region_of(paddr) {
+fn block_key(paddr: u32) -> u32 {
+    // Blocks span at most PAGE_SIZE bytes. Only the last mapped page can
+    // continue outside RAM instead of wrapping to the first word.
+    if paddr < RAM.end - PAGE_SIZE as u32 {
         ram_offset(paddr) as u32
     } else {
         paddr
@@ -218,6 +222,24 @@ mod tests {
             assert!(cache.pages[RAM_PAGES - 1].is_empty());
             assert!(cache.pages[0].is_empty());
         }
+    }
+
+    #[test]
+    fn last_mirror_has_no_wrap_after_the_end_of_mapped_ram() {
+        let mut cache = PagedCache::default();
+        let first = RAM_SIZE as u32 - 12;
+        let last = 4 * RAM_SIZE as u32 - 12;
+        let wrapped = cache.insert(first, Block(6));
+        assert!(cache.get(&cpu_at(last)).is_none());
+        let tail = cache.insert(last, Block(6));
+
+        assert_eq!(wrapped.pages.as_slice(), &[RAM_PAGES - 1, 0]);
+        assert_eq!(tail.pages.as_slice(), &[RAM_PAGES - 1]);
+        assert!(!cache.invalidate(0, Some(&tail)));
+        assert!(cache.get(&cpu_at(first)).is_none());
+        assert!(Rc::ptr_eq(&cache.get(&cpu_at(last)).unwrap(), &tail));
+        assert!(cache.invalidate(first, Some(&tail)));
+        assert!(cache.get(&cpu_at(last)).is_none());
     }
 
     #[test]

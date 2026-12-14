@@ -2,8 +2,8 @@ use alloc::{rc::Rc, vec::Vec};
 use core::{cell::Cell, ops::Deref};
 
 use crate::machine::{
-    cpu::{Cpu, Exception, Instruction},
-    interconnect::RAM_SIZE,
+    cpu::{Cpu, Exception, Instruction, TranslationResult},
+    interconnect::{RAM_SIZE, Region, region_of},
 };
 
 mod block;
@@ -14,6 +14,15 @@ mod index;
 const SLOTS: usize = 1 << 10;
 const PAGE_SIZE: usize = SLOTS * size_of::<u32>();
 const RAM_PAGES: usize = RAM_SIZE / PAGE_SIZE;
+pub(super) const MAX_BLOCK_LEN: usize = SLOTS;
+
+// Only RAM has write tracking. Scratchpad and MMIO must be fetched live.
+pub(super) fn cacheable_pc(cpu: &Cpu) -> Option<u32> {
+    let TranslationResult::PhysAddr(pc) = cpu.mmu.translate_addr(cpu.pc) else {
+        return None;
+    };
+    (pc.is_multiple_of(4) && matches!(region_of(pc), Region::Ram | Region::Bios)).then_some(pc)
+}
 
 #[derive(Default)]
 pub struct CodeCache {
