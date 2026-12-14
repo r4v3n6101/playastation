@@ -12,7 +12,7 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Module, ModuleResult, default_libcall_names};
+use cranelift_module::{Module, ModuleError, default_libcall_names};
 
 use super::{
     CpuEngine, ExecutionMode, ExecutionPolicy, ExecutionResult, PolicyContext, StopReason,
@@ -31,6 +31,7 @@ mod memory;
 
 const MAX_BLOCKS: usize = 8192;
 const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
+type CompileResult<T> = Result<T, Box<ModuleError>>;
 
 /// Counters for the current executable module, reset on full invalidation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -139,7 +140,7 @@ pub(super) struct Compiler {
 }
 
 impl Compiler {
-    fn new() -> ModuleResult<Self> {
+    fn new() -> CompileResult<Self> {
         let builder = JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())?;
         let mut module = JITModule::new(builder);
         let config = module.target_config();
@@ -185,7 +186,7 @@ impl Compiler {
         self.stats.compiled_blocks >= MAX_BLOCKS || self.stats.code_bytes >= MAX_CODE_BYTES
     }
 
-    fn compile(&mut self, block: &CodeBlock) -> ModuleResult<Option<Box<CompiledBlock>>> {
+    fn compile(&mut self, block: &CodeBlock) -> CompileResult<Option<Box<CompiledBlock>>> {
         let module = self.module.as_mut().unwrap();
         let config = module.target_config();
         let mut ctx = module.make_context();
@@ -231,19 +232,20 @@ impl CpuEngine {
             return None;
         }
         let native = block.native.get_or_init(|| {
-            let compiler = match &mut self.compiler {
-                Some(compiler) => compiler,
-                None => self.compiler.insert(Box::new(Compiler::new().ok()?)),
-            };
-            match compiler.compile(block) {
-                Ok(code) => code,
-                Err(error) => {
-                    tracing::warn!(%error, "JIT compilation failed");
-                    None
-                }
-            }
+            self.compile_block(block).unwrap_or_else(|error| {
+                tracing::warn!(%error, "JIT compilation failed");
+                None
+            })
         });
         native.as_ref().map(|code| code.entry)
+    }
+
+    fn compile_block(&mut self, block: &CodeBlock) -> CompileResult<Option<Box<CompiledBlock>>> {
+        let compiler = match &mut self.compiler {
+            Some(compiler) => compiler,
+            None => self.compiler.insert(Box::new(Compiler::new()?)),
+        };
+        compiler.compile(block)
     }
 
     pub(super) fn run_jit(
@@ -292,8 +294,10 @@ mod tests {
     }
 
     fn fixture(words: &[u32]) -> (CpuEngine, Cpu, Bus) {
-        let mut engine = CpuEngine::default();
-        engine.policy = Box::new(ExecutionMode::Jit);
+        let engine = CpuEngine {
+            policy: Box::new(ExecutionMode::Jit),
+            ..CpuEngine::default()
+        };
         let mut bus = Bus::default();
         write(&mut bus, PC, words);
         let mut cpu = Cpu {
@@ -326,6 +330,22 @@ mod tests {
         engine.cache_invalidate_all();
         assert!(engine.cache.get(&cpu).is_none());
         assert!(engine.compiler.is_none());
+    }
+
+    #[test]
+    fn module_rollover_drops_links_before_recompiling() {
+        let (mut engine, mut cpu, mut bus) = fixture(&[0x1000_ffff, 0x2508_0001]);
+        engine.run_for(&mut cpu, &mut bus, 4);
+        assert_eq!(engine.jit_stats().tail_calls, 1);
+        let old = BlockLink::new(cpu.pc, &engine.cache.get(&cpu).unwrap());
+        engine.compiler.as_mut().unwrap().stats.code_bytes = MAX_CODE_BYTES;
+
+        engine.run_for(&mut cpu, &mut bus, 4);
+        assert!(old.resolve(cpu.pc).is_none());
+        assert_eq!(engine.jit_stats().compiled_blocks, 1);
+        assert_eq!(engine.jit_stats().tail_calls, 1);
+        assert_eq!(engine.cache.get(&cpu).unwrap().hits(), 2);
+        assert_eq!(cpu.gpr[8], 4);
     }
 
     #[test]
