@@ -2,13 +2,13 @@
 
 An experimental PlayStation (PS1/PSX) emulation core written in Rust.
 
-The crate is `no_std` with `alloc` and does not provide a windowing, audio, filesystem, or event-loop abstraction. These are left to the host application.
+The default build uses `no_std` with `alloc`. The host application supplies windowing, audio, filesystem access and an event loop.
 
 ## Status
 
 Currently implemented:
 
-- MIPS R3000A CPU interpreter with a decoded-block cache
+- MIPS R3000A CPU interpreter with a decoded-block cache and an optional native JIT
 - Geometry Transformation Engine (GTE/COP2)
 - GPU command processing and software rendering
 - Interrupts and timers
@@ -102,8 +102,8 @@ fn main() {
 ### Optional native JIT
 
 Enable the `jit` Cargo feature on a native host with `std` and executable memory.
-The default policy still uses the interpreters. To promote a block after 64
-previous invocations, use `console.set_exec_policy(playastation::run::JitPolicy { threshold: 64 })`.
+The default policy still uses the interpreters. To promote a block after 1024
+previous invocations, use `console.set_exec_policy(playastation::run::JitPolicy { threshold: 1_024 })`.
 The threshold is a tuning parameter. `ExecutionMode::Jit` requests compilation
 on first use regardless of the remaining budget.
 
@@ -125,6 +125,11 @@ engine still checks the cycle budget, BIOS hooks, interrupts and the policy.
 `ExecutionMode::JitUnlinked` disables chaining for comparisons using the same
 machine code. Inspect `console.jit_stats()` for module size, entries from Rust
 and tail calls since the last full reset.
+
+See the [CPU benchmarks](benches/README.md) to compare the engines on
+identical MIPS programs or validate a BIOS boot against the interpreters.
+
+### Disc images
 
 `Disc::read_sector()` operates on `RawSector`, a complete 2352-byte CD sector, including its 12-byte synchronization prefix. `Disc::tracks()` describes the disc TOC: each track's mode, INDEX 01 LBA, and preceding INDEX 00 pregap. It defaults to one Mode 2 data track for plain BIN images.
 

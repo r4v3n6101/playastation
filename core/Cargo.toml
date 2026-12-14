@@ -53,3 +53,7 @@ harness = false
 [[bench]]
 name = "cpu_memory"
 harness = false
+
+[[example]]
+name = "compare_jit"
+required-features = ["jit"]

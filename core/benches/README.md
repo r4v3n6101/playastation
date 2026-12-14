@@ -22,27 +22,43 @@ baseline summaries are in `baselines/`.
 
 The [three-way cache comparison](baselines/cache-index-2026-11-16.md) records
 HashMap, blart and the custom page table, including allocation measurements.
+The [JIT comparison](baselines/jit-2026-12-14.md) includes a BIOS boot and
+the cost of linking on both small and large working sets.
+
+On a native host, enable the optional JIT modes with
+
+```sh
+cargo test -p playastation --lib --locked --features jit
+cargo bench -p playastation --locked --features jit --bench cpu -- --test
+cargo bench -p playastation --locked --features jit --bench cpu
+```
 
 ## What is measured
 
-`cpu.rs` runs identical MIPS programs through `CpuEngine`. The only difference
-between the two modes is the policy: `ExecutionMode::Interpreter` always
-executes a single instruction; `ExecutionMode::CachedInterpreter` always
-executes a decoded block. Both modes use the engine's normal policy lookup.
+`cpu.rs` runs identical MIPS programs through `CpuEngine`. Each mode uses a
+fixed policy and the engine's normal policy lookup.
 
-The default console policy is separate: it selects single instructions when
-the remaining budget is below eight cycles. These benchmarks deliberately
-measure the individual modes, rather than that mixture.
+| Label | Policy | Execution |
+|---|---|---|
+| `interpreter` | `Interpreter` | Fetch and execute a single instruction |
+| `cached` | `CachedInterpreter` | Execute a decoded block |
+| `jit` | `JitUnlinked` | Compile on first use and return after each block |
+| `jit_linked` | `Jit` | Allow tail calls to already compiled targets |
+
+Both JIT policies use the same generated code and fall back to decoded blocks
+for unsupported instructions. The default console policy selects single
+instructions when the remaining budget is below eight cycles. The separate
+BIOS example also exercises that policy and JIT promotion by hit count.
 
 The MIPS programs and reference results live in `support/mod.rs` and are shared
 by the timing and memory executables.
 
-Every program finishes at a `BREAK` instruction. Before measuring, both modes
+Every program finishes at a `BREAK` instruction. Before measuring, all modes
 are checked against independently computed register and RAM results, expected
 PC, pending load/branch state, and exact guest cycles. Validation runs with a
 fresh cache, the same cache again, and after `invalidate_all`. The budget is
-the known total cycle count, including `BREAK`; both modes must reach it with
-the same stop reason. A cached block is never cut short to match a budget.
+the known total cycle count, including `BREAK`. All modes must reach it with
+the same stop reason. The budget is checked between blocks.
 
 | Workload | Work per iteration | Guest instructions | Guest cycles |
 |---|---|---:|---:|
@@ -63,16 +79,18 @@ between repeats.
 
 ## Timing boundaries
 
-- **Warm:** execute one complete pass before timing, retain the engine/cache,
-  and reset CPU registers outside each timed iteration. No cache clear occurs
-  between iterations. Invalidation still happens naturally in the store test.
-- **Cold:** create a new engine with an empty code cache outside every timed
-  iteration. Decoding, insertion and execution are timed; engine construction
-  and destruction are excluded. Within that first pass, repeated visits can
-  already hit the cache. Thus `cold` means *first program pass*, not a cache miss
-  on every instruction or block.
+- **Warm** runs two complete passes before timing and retains the engine.
+  The first pass compiles targets. The second can link edges to targets that
+  were cold on first visit. The harness checks that native code ran and that
+  linked runs actually used tail calls, except in `invalidation`. That workload
+  evicts the active block and pays for recompilation even after warm-up.
+  CPU registers are reset outside each timed iteration.
+- **Cold** creates an engine with an empty code cache outside every timed
+  iteration. The timer includes decoding, insertion, JIT setup, compilation
+  and execution. Engine destruction is excluded. Repeated visits within that
+  first pass can already hit the cache.
 - Bus creation, RAM loading, reference calculations and validation are outside
-  the timer in both modes. Input/code are fixed and outputs are overwritten on
+  the timer in all modes. Input/code are fixed and outputs are overwritten on
   each pass, so the bus can be reused. Host CPU caches are not flushed.
 
 The harness uses Criterion's `iter_batched_ref` with `PerIteration` to keep
@@ -108,7 +126,19 @@ and indirect jumps are not measured. A change should
 be evaluated across the cases, including cold execution and invalidation,
 rather than by the fastest loop alone.
 
-A future JIT policy can use the same programs, reference results and metrics.
-Its warm setup must explicitly run enough passes to compile every intended hot
-block before timing. The cold measurement should keep compilation inside the
-timer. Separate compiler-only measurements can then explain first-pass cost.
+## BIOS comparison
+
+Supply a local 512 KiB BIOS image to run the first three emulated seconds
+with the software renderer and no disc.
+
+```sh
+cargo run -p playastation --release --locked --features jit --example compare_jit -- /path/to/bios.bin
+```
+
+The example checks both fixed JIT modes against the cached interpreter and
+both threshold policies against the default scheduler policy. It compares
+cycles, PC, GPRs, HI/LO, COP0 and pending loads and branches on every step,
+RAM every 4096 steps and at the end, and final scratchpad and framebuffer.
+Timing is separate from validation. Each of seven trials starts with a fresh
+console and includes all JIT compilation. The order rotates between trials.
+The example prints the samples, medians and native execution counters.
