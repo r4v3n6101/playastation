@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use core::cell::Cell;
 
 use crate::{
     SystemTime,
@@ -9,11 +8,15 @@ use crate::{
     },
 };
 
+#[cfg(feature = "jit")]
+pub use policy::JitPolicy;
 pub use policy::{DefaultPolicy, ExecutionMode, ExecutionPolicy, PolicyContext};
 
 mod cache;
 mod decoder;
 mod interpreter;
+#[cfg(feature = "jit")]
+mod jit;
 mod policy;
 
 const BLOCK_DECODER_LIMIT: usize = 1024;
@@ -23,7 +26,7 @@ pub struct ExecutionResult {
     pub stop_reason: StopReason,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum StopReason {
     UnitEnded,
     Stalled,
@@ -35,6 +38,8 @@ pub enum StopReason {
 pub struct CpuEngine {
     pub policy: Box<dyn ExecutionPolicy>,
     cache: cache::CodeCache,
+    #[cfg(feature = "jit")]
+    compiler: Option<Box<jit::Compiler>>,
 }
 
 impl Default for CpuEngine {
@@ -42,6 +47,8 @@ impl Default for CpuEngine {
         Self {
             policy: Box::new(DefaultPolicy),
             cache: cache::CodeCache::default(),
+            #[cfg(feature = "jit")]
+            compiler: None,
         }
     }
 }
@@ -49,6 +56,10 @@ impl Default for CpuEngine {
 impl CpuEngine {
     pub fn cache_invalidate_all(&mut self) {
         self.cache.invalidate_all();
+        #[cfg(feature = "jit")]
+        {
+            self.compiler = None;
+        }
     }
 
     pub fn cache_invalidate_by_addr(&mut self, paddr: u32) {
@@ -70,6 +81,7 @@ impl CpuEngine {
             let before = result.cycles_elapsed;
             let remaining = budget - result.cycles_elapsed;
             self.run_unit(&mut result, cpu, bus, remaining);
+            Self::catch_bios_hook(&mut result, cpu);
 
             if let StopReason::UnitEnded = result.stop_reason {
                 // Prevent deadloop
@@ -93,39 +105,36 @@ impl CpuEngine {
         bus: &mut Bus,
         budget: SystemTime,
     ) {
-        // TODO : don't like searching a block for a dead simple ins-by-ins interpreter
+        #[cfg(feature = "jit")]
+        if self.compiler.as_ref().is_some_and(|jit| jit.is_full()) {
+            self.cache_invalidate_all();
+        }
+
         let block = self.cache.get(cpu);
         let mode = self.policy.select(PolicyContext {
             budget,
-            hits: block.as_ref().map_or(0, |block| block.hits.get()),
+            hits: block.as_ref().map_or(0, |block| block.hits()),
         });
 
-        match mode {
-            ExecutionMode::Interpreter => {
-                interpreter::run_single(result, cpu, bus, &mut self.cache);
-            }
-            ExecutionMode::CachedInterpreter => {
-                let block = block.unwrap_or_else(|| {
-                    let TranslationResult::PhysAddr(paddr) = cpu.mmu.translate_addr(cpu.pc) else {
-                        panic!("non-executable memory");
-                    };
-
-                    self.cache.insert(
-                        paddr,
-                        cache::CodeBlock {
-                            ops: decoder::fetch_and_decode_block(cpu, bus, BLOCK_DECODER_LIMIT),
-                            hits: Cell::new(0),
-                        },
-                    )
-                });
-
-                // TODO : there? not sure
-                block.hits.update(|hits| hits.saturating_add(1));
-                interpreter::run_block(result, cpu, bus, &mut self.cache, &block);
-            }
+        if mode == ExecutionMode::Interpreter {
+            interpreter::run_single(result, cpu, bus, &mut self.cache);
+            return;
         }
 
-        Self::catch_bios_hook(result, cpu);
+        let block = block.unwrap_or_else(|| {
+            let TranslationResult::PhysAddr(paddr) = cpu.mmu.translate_addr(cpu.pc) else {
+                panic!("non-executable memory");
+            };
+            let ops = decoder::fetch_and_decode_block(cpu, bus, BLOCK_DECODER_LIMIT);
+            self.cache.insert(paddr, cache::CodeBlock::new(ops))
+        });
+        block.record_hit();
+
+        #[cfg(feature = "jit")]
+        if mode == ExecutionMode::Jit && self.run_jit(result, cpu, bus, &block) {
+            return;
+        }
+        interpreter::run_block(result, cpu, bus, &mut self.cache, &block);
     }
 
     fn catch_bios_hook(result: &mut ExecutionResult, cpu: &Cpu) {

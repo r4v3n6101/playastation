@@ -22,7 +22,28 @@ pub struct CodeCache {
 
 pub struct CodeBlock {
     pub ops: Vec<Result<Instruction, Exception>>,
-    pub hits: Cell<u64>,
+    hits: Cell<u64>,
+    #[cfg(feature = "jit")]
+    pub native: core::cell::OnceCell<Option<super::jit::CompiledBlock>>,
+}
+
+impl CodeBlock {
+    pub fn new(ops: Vec<Result<Instruction, Exception>>) -> Self {
+        Self {
+            ops,
+            hits: Cell::new(0),
+            #[cfg(feature = "jit")]
+            native: Default::default(),
+        }
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.get()
+    }
+
+    pub fn record_hit(&self) {
+        self.hits.update(|hits| hits.saturating_add(1));
+    }
 }
 
 pub struct CodeBlockHandle {

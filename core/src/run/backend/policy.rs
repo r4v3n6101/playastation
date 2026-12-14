@@ -16,6 +16,27 @@ pub struct PolicyContext {
 pub enum ExecutionMode {
     Interpreter,
     CachedInterpreter,
+    /// Compile on first use and fall back to the decoded block when needed.
+    #[cfg(feature = "jit")]
+    Jit,
+}
+
+/// Keep cold code in the interpreter and compile frequently invoked blocks.
+#[cfg(feature = "jit")]
+pub struct JitPolicy {
+    pub threshold: u64,
+}
+
+#[cfg(feature = "jit")]
+impl ExecutionPolicy for JitPolicy {
+    fn select(&mut self, context: PolicyContext) -> ExecutionMode {
+        match DefaultPolicy.select(context) {
+            ExecutionMode::CachedInterpreter if context.hits >= self.threshold => {
+                ExecutionMode::Jit
+            }
+            mode => mode,
+        }
+    }
 }
 
 impl ExecutionPolicy for ExecutionMode {

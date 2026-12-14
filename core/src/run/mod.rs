@@ -1,6 +1,8 @@
 use alloc::{boxed::Box, string::String};
 use core::mem;
 
+#[cfg(feature = "jit")]
+pub use backend::JitPolicy;
 pub use backend::{
     CpuEngine, DefaultPolicy, ExecutionMode, ExecutionPolicy, ExecutionResult, PolicyContext,
     StopReason,
