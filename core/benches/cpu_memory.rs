@@ -50,7 +50,7 @@ fn main() {
         w.validate(ExecutionMode::CachedInterpreter);
         let mut bus = w.bus();
         let before = LIVE_BYTES.load(Relaxed);
-        let mut engine = CpuEngine::new(ExecutionMode::CachedInterpreter);
+        let mut engine = support::engine(ExecutionMode::CachedInterpreter);
         let empty = LIVE_BYTES.load(Relaxed) - before;
         let allocations = ALLOCATIONS.load(Relaxed);
         let mut cpu = w.cpu;
@@ -66,7 +66,7 @@ fn main() {
             "{},{},{},{empty},{filled},{cleared},{allocations}",
             w.name,
             w.instructions,
-            size_of::<CpuEngine<ExecutionMode>>()
+            size_of::<CpuEngine>()
         );
     }
 }

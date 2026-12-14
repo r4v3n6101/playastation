@@ -28,7 +28,7 @@ HashMap, blart and the custom page table, including allocation measurements.
 `cpu.rs` runs identical MIPS programs through `CpuEngine`. The only difference
 between the two modes is the policy: `ExecutionMode::Interpreter` always
 executes a single instruction; `ExecutionMode::CachedInterpreter` always
-executes a decoded block. Neither fixed policy needs a statistics lookup.
+executes a decoded block. Both modes use the engine's normal policy lookup.
 
 The default console policy is separate: it selects single instructions when
 the remaining budget is below eight cycles. These benchmarks deliberately
@@ -59,8 +59,7 @@ The dispatch workloads execute eight instructions per block and put block
 starts 64 bytes apart. They cover both a small and a larger cache working set.
 The invalidation workload writes the same instruction value back: it measures
 page invalidation, early exit and decoding again, without changing the workload
-between repeats. A separate engine regression test changes the instruction and
-checks that the new value executes.
+between repeats.
 
 ## Timing boundaries
 

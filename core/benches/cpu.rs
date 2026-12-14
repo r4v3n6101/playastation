@@ -1,7 +1,7 @@
 use std::{hint::black_box, time::Duration};
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use playastation::run::{CpuEngine, ExecutionMode};
+use playastation::run::ExecutionMode;
 
 mod support;
 
@@ -22,7 +22,7 @@ fn cpu(c: &mut Criterion) {
                 group.bench_function(BenchmarkId::from_parameter(name), |b| {
                     if cold {
                         b.iter_batched_ref(
-                            || (CpuEngine::new(mode), w.cpu),
+                            || (support::engine(mode), w.cpu),
                             |(engine, cpu)| {
                                 let result = engine.run_for(cpu, &mut bus, black_box(w.cycles));
                                 black_box((&*cpu, &bus.ram, result));
@@ -30,7 +30,7 @@ fn cpu(c: &mut Criterion) {
                             BatchSize::PerIteration,
                         );
                     } else {
-                        let mut engine = CpuEngine::new(mode);
+                        let mut engine = support::engine(mode);
                         let mut cpu = w.cpu;
                         let result = engine.run_for(&mut cpu, &mut bus, w.cycles);
                         w.check(&cpu, &bus, &result);

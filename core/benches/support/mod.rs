@@ -1,6 +1,8 @@
 use playastation::{
-    cpu::{Cpu, Exception},
-    interconnect::{RAM_SIZE, bus::Bus},
+    machine::{
+        cpu::{Cpu, Exception},
+        interconnect::{RAM_SIZE, bus::Bus},
+    },
     run::{CpuEngine, ExecutionMode, ExecutionResult, StopReason},
 };
 
@@ -68,7 +70,7 @@ impl Workload {
     }
 
     pub(crate) fn validate(&self, mode: ExecutionMode) {
-        let mut engine = CpuEngine::new(mode);
+        let mut engine = engine(mode);
         let mut bus = self.bus();
         // Check first execution, reuse of the same cache, and execution after a clear.
         for clear in [false, false, true] {
@@ -80,6 +82,12 @@ impl Workload {
             self.check(&cpu, &bus, &result);
         }
     }
+}
+
+pub(crate) fn engine(mode: ExecutionMode) -> CpuEngine {
+    let mut engine = CpuEngine::default();
+    engine.policy = Box::new(mode);
+    engine
 }
 
 fn alu() -> Workload {
