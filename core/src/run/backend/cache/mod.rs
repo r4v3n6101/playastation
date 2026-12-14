@@ -1,10 +1,19 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::{cell::Cell, ops::Deref};
 
-use crate::machine::cpu::{Cpu, Exception, Instruction};
+use crate::machine::{
+    cpu::{Cpu, Exception, Instruction},
+    interconnect::RAM_SIZE,
+};
 
 mod block;
 mod index;
+
+// Split the aligned word index into 10 page bits and 10 slot bits.
+// The root only needs the pages occupied by RAM and BIOS.
+const SLOTS: usize = 1 << 10;
+const PAGE_SIZE: usize = SLOTS * size_of::<u32>();
+const RAM_PAGES: usize = RAM_SIZE / PAGE_SIZE;
 
 #[derive(Default)]
 pub struct CodeCache {

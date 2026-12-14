@@ -1,5 +1,4 @@
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
-use core::mem;
 
 use smallvec::SmallVec;
 
@@ -8,11 +7,7 @@ use crate::machine::{
     interconnect::{RAM_SIZE, Region, region_of},
 };
 
-use super::index::BlockIndex;
-
-const PAGE_BITS: usize = 12;
-const PAGE_SIZE: usize = 1 << PAGE_BITS;
-const PAGES: usize = RAM_SIZE / PAGE_SIZE;
+use super::{PAGE_SIZE, RAM_PAGES, index::BlockIndex};
 
 pub trait CacheEntry {
     fn num_of_ops(&self) -> usize;
@@ -22,7 +17,7 @@ pub struct PagedCache<T> {
     /// `phys_pc` -> [`Cached`]
     by_pc: BlockIndex<Rc<Cached<T>>>,
     /// Page -> array of [`Cached`]
-    pages: Box<[Vec<u32>; PAGES]>,
+    pages: Box<[Vec<u32>; RAM_PAGES]>,
 }
 
 pub struct Cached<T> {
@@ -48,9 +43,9 @@ impl<T> PagedCache<T> {
     /// Returns `true` if entry is invalidated
     pub fn invalidate(&mut self, paddr: u32, cached: Option<&Cached<T>>) -> bool {
         if let Region::Ram = region_of(paddr) {
-            let page = page_of(paddr);
+            let page = ram_offset(paddr) / PAGE_SIZE;
             while let Some(phys_pc) = self.pages[page].pop() {
-                if let Some(block) = self.by_pc.remove(&phys_pc) {
+                if let Some(block) = self.by_pc.remove(phys_pc) {
                     let other_pages = block.pages.iter().copied().filter(|&p| p != page);
                     self.unlink_pages(phys_pc, other_pages);
                 }
@@ -72,7 +67,7 @@ impl<T> PagedCache<T> {
         };
 
         let phys_pc = maybe_cut_ram_mirrors(phys_pc);
-        self.by_pc.get(&phys_pc).map(Rc::clone)
+        self.by_pc.get(phys_pc).map(Rc::clone)
     }
 
     fn unlink_pages(&mut self, phys_pc: u32, pages: impl IntoIterator<Item = usize>) {
@@ -111,30 +106,30 @@ fn pages_for_block(phys_pc: u32, num_ops: usize) -> SmallVec<[usize; 2]> {
     let mut pages = SmallVec::new();
 
     if num_ops != 0 && region_of(phys_pc) == Region::Ram {
-        let first_page = page_of(phys_pc);
-        let byte_len = num_ops.saturating_mul(mem::size_of::<u32>());
+        let first_page = ram_offset(phys_pc) / PAGE_SIZE;
+        let byte_len = num_ops.saturating_mul(size_of::<u32>());
         let page_offset = phys_pc as usize & (PAGE_SIZE - 1);
         let page_count = page_offset
             .saturating_add(byte_len)
             .div_ceil(PAGE_SIZE)
-            .min(PAGES);
+            .min(RAM_PAGES);
 
         for offset in 0..page_count {
             // A block can continue into the next mirror at the end of RAM.
-            pages.push((first_page + offset) % PAGES);
+            pages.push((first_page + offset) % RAM_PAGES);
         }
     }
 
     pages
 }
 
-fn page_of(paddr: u32) -> usize {
-    ((paddr as usize) & (RAM_SIZE - 1)) >> PAGE_BITS
+fn ram_offset(paddr: u32) -> usize {
+    paddr as usize & (RAM_SIZE - 1)
 }
 
 fn maybe_cut_ram_mirrors(paddr: u32) -> u32 {
     if let Region::Ram = region_of(paddr) {
-        paddr & (RAM_SIZE as u32 - 1)
+        ram_offset(paddr) as u32
     } else {
         paddr
     }
@@ -210,13 +205,17 @@ mod tests {
         let ram_size = RAM_SIZE as u32;
         for mirror in 0..4 {
             let mut cache = PagedCache::default();
-            // The second instruction is at the beginning of the next RAM mirror.
-            let pc = 2 * ram_size - 4;
-            let block = cache.insert(pc, Block(2));
+            let pc = 2 * ram_size - 12;
+            let block = cache.insert(pc, Block(6));
+            assert!(Rc::ptr_eq(
+                &cache.get(&cpu_at(0x8000_0000 | (ram_size - 12))).unwrap(),
+                &block
+            ));
+            assert_eq!(block.pages.as_slice(), &[RAM_PAGES - 1, 0]);
 
             assert!(cache.invalidate(mirror * ram_size, Some(&block)));
             assert!(cache.get(&cpu_at(0x8000_0000 | pc)).is_none());
-            assert!(cache.pages[PAGES - 1].is_empty());
+            assert!(cache.pages[RAM_PAGES - 1].is_empty());
             assert!(cache.pages[0].is_empty());
         }
     }
