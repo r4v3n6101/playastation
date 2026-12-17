@@ -20,6 +20,7 @@ const DMA_CTRL: Range<u32> = 0x1F80_1080..0x1F80_1100;
 const TIMER_CTRL: Range<u32> = 0x1F80_1100..0x1F80_1130;
 const CDROM: Range<u32> = 0x1F80_1800..0x1F80_1804;
 const GPU: Range<u32> = 0x1F80_1810..0x1F80_1818;
+const MDEC: Range<u32> = 0x1F80_1820..0x1F80_1828;
 const SPU: Range<u32> = 0x1F80_1C00..0x1F80_2000;
 const EXPANSION2: Range<u32> = 0x1F80_2000..0x1F80_3000;
 const BIOS: Range<u32> = 0x1FC0_0000..0x1FC8_0000;
@@ -37,6 +38,7 @@ pub enum Region {
     Timer,
     CdRom,
     Gpu,
+    Mdec,
     Spu,
     HwRegs,
     Unmapped,
@@ -55,6 +57,7 @@ pub fn region_of(paddr: u32) -> Region {
         x if TIMER_CTRL.contains(&x) => Region::Timer,
         x if CDROM.contains(&x) => Region::CdRom,
         x if GPU.contains(&x) => Region::Gpu,
+        x if MDEC.contains(&x) => Region::Mdec,
         x if SPU.contains(&x) => Region::Spu,
         x if HW_REGS.contains(&x) => Region::HwRegs,
         _ => Region::Unmapped,

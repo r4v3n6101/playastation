@@ -11,6 +11,7 @@ Currently implemented:
 - MIPS R3000A CPU interpreter with a decoded-block cache
 - Geometry Transformation Engine (GTE/COP2)
 - GPU command processing and software rendering
+- MDEC video decoding via `libmdec`
 - Interrupts and timers
 - DMA
 - CD-ROM emulation (partial)
@@ -114,7 +115,6 @@ For more specialized integrations, custom rendering can be implemented through `
 Several parts of the PlayStation hardware are still missing or incomplete:
 
 - SPU audio synthesis and CD audio playback
-- MDEC video decoding
 - memory cards
 - complete CD-ROM command and track handling
 - some CPU, DMA, and device access paths

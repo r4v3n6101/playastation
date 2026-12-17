@@ -15,6 +15,14 @@ const POLL_INTERVAL: SystemTime = 128;
 
 const CHANNELS: usize = 7;
 
+const MDEC_IN: usize = 0;
+const MDEC_OUT: usize = 1;
+const GPU: usize = 2;
+const CDROM: usize = 3;
+const SPU: usize = 4;
+const PIO: usize = 5;
+const OTC: usize = 6;
+
 #[derive(Debug, Default)]
 pub struct DmaController {
     /// Channels.
@@ -174,54 +182,107 @@ impl Dicr {
     }
 }
 
+impl Bcr {
+    fn decode_word_count(&self) -> u32 {
+        Self::decode_count(self.word_count())
+    }
+
+    fn decode_block_count(&self) -> u32 {
+        Self::decode_count(self.block_count())
+    }
+
+    fn decode_count(value: u16) -> u32 {
+        match value {
+            0 => 0x1_0000,
+            count => u32::from(count),
+        }
+    }
+}
+
 impl DmaController {
     pub(crate) fn run(bus: &mut Bus, mut ram_touched: impl FnMut(u32)) -> SystemTime {
-        let mut duration: SystemTime = 0;
+        let duration = if let Some(ch) = Self::pick_highest_priority_chan(bus) {
+            let chan = &bus.dma_ctrl.channels[ch];
 
-        if let Some(ch) = bus.dma_ctrl.pick_highest_priority_chan() {
-            let mut chan = bus.dma_ctrl.channels[ch];
+            let transfer_span = tracing::debug_span!(
+                target: "dma",
+                "transfer",
+                index=%ch,
+                ?chan
+            );
+            let _guard = transfer_span.enter();
 
-            // trigger bit must be present when sync_mode is Manual
-            if !matches!(chan.chcr.sync_mode(), SyncMode::Manual) || chan.chcr.trigger() {
-                {
-                    let transfer_span = tracing::debug_span!(
-                        target: "dma",
-                        "transfer",
-                        index=%ch,
-                        ?chan
-                    );
-                    let _guard = transfer_span.enter();
+            let (elapsed, complete) = match chan.chcr.sync_mode() {
+                SyncMode::Manual => (handler::do_manual(bus, ch, &mut ram_touched), true),
+                SyncMode::Request => handler::do_block(bus, ch, &mut ram_touched),
+                SyncMode::LinkedList => (handler::do_linked_list(bus, ch), true),
+                SyncMode::Reserved => unreachable!(),
+            };
+            tracing::trace!(%elapsed, %complete, "dma transfer");
 
-                    let elapsed = match chan.chcr.sync_mode() {
-                        SyncMode::Manual => {
-                            handler::do_manual(bus, ch, &mut chan, &mut ram_touched)
-                        }
-                        SyncMode::Request => {
-                            handler::do_block(bus, ch, &mut chan, &mut ram_touched)
-                        }
-                        SyncMode::LinkedList => handler::do_linked_list(bus, ch, &mut chan),
-                        SyncMode::Reserved => unreachable!(),
-                    };
-                    tracing::trace!(%elapsed, "dma transfer completed");
-                    duration = duration.saturating_add(elapsed);
-                }
-
-                chan.chcr.set_active(false);
-                chan.chcr.set_trigger(false);
+            if complete {
+                let chcr = &mut bus.dma_ctrl.channels[ch].chcr;
+                chcr.set_active(false);
+                chcr.set_trigger(false);
 
                 let was_asserted = bus.dma_ctrl.dicr.irq_signal();
                 bus.dma_ctrl.dicr.set_irq_lane(ch);
                 if !was_asserted && bus.dma_ctrl.dicr.irq_signal() {
                     bus.int_ctrl.raise(InterruptFlags::DMA);
                 }
-
-                bus.dma_ctrl.channels[ch] = chan;
             }
-        }
+
+            elapsed
+        } else {
+            0
+        };
 
         bus.scheduler.schedule(Event::Dma, duration + POLL_INTERVAL);
 
         duration
+    }
+
+    fn pick_highest_priority_chan(bus: &Bus) -> Option<usize> {
+        fn dma_prio(dpcr: u32, ch: usize) -> u8 {
+            ((dpcr >> (ch * 4)) & 0x7) as u8
+        }
+        fn dma_enabled(dpcr: u32, ch: usize) -> bool {
+            ((dpcr >> (ch * 4 + 3)) & 1) != 0
+        }
+
+        let mut best = None;
+        let mut best_prio = u8::MAX;
+
+        let dpcr = u32::from_le_bytes(bus.dma_ctrl.dpcr.into_bytes());
+        for ch in 0..CHANNELS {
+            if !dma_enabled(dpcr, ch) {
+                continue;
+            }
+
+            let chan = &bus.dma_ctrl.channels[ch];
+            if !chan.chcr.active() || !bus.dma_ctrl.ready(bus, ch) {
+                continue;
+            }
+
+            let prio = dma_prio(dpcr, ch);
+            if prio < best_prio {
+                best = Some(ch);
+                best_prio = prio;
+            }
+        }
+
+        best
+    }
+
+    fn ready(&self, bus: &Bus, ch: usize) -> bool {
+        let chan = &self.channels[ch];
+        let words = chan.bcr.decode_word_count() as usize;
+        match (chan.chcr.sync_mode(), ch, chan.chcr.direction()) {
+            (SyncMode::Manual, _, _) => chan.chcr.trigger(),
+            (SyncMode::Request, MDEC_IN, Direction::FromRam) => bus.mdec.dma_in_ready_for(words),
+            (SyncMode::Request, MDEC_OUT, Direction::ToRam) => bus.mdec.dma_out_ready_for(words),
+            _ => true,
+        }
     }
 
     pub(crate) fn read_mmio(&mut self, dest: &mut [u8], maddr: u32) {
@@ -264,29 +325,29 @@ impl DmaController {
         match maddr {
             ..0x70 => {
                 let reg = maddr % 0x10;
-                let chan = (maddr / 0x10) as usize;
+                let chan = &mut self.channels[(maddr / 0x10) as usize];
                 match reg {
                     0x0..0x4 => {
-                        self.channels[chan].madr = u32::from_le_bytes(write_part::<4, 4>(
+                        chan.madr = u32::from_le_bytes(write_part::<4, 4>(
                             maddr,
                             value,
-                            self.channels[chan].madr.to_le_bytes(),
+                            chan.madr.to_le_bytes(),
                         ));
                     }
                     0x4..0x8 => {
-                        self.channels[chan].bcr = Bcr::from_bytes(write_part::<4, 4>(
+                        chan.bcr = Bcr::from_bytes(write_part::<4, 4>(
                             maddr,
                             value,
-                            self.channels[chan].bcr.into_bytes(),
+                            chan.bcr.into_bytes(),
                         ));
                     }
                     // same as above
                     #[allow(clippy::manual_range_patterns)]
                     0x8..0xC | 0xC..0x10 => {
-                        self.channels[chan].chcr = Chcr::from_bytes(write_part::<4, 4>(
+                        chan.chcr = Chcr::from_bytes(write_part::<4, 4>(
                             maddr,
                             value,
-                            self.channels[chan].chcr.into_bytes(),
+                            chan.chcr.into_bytes(),
                         ));
                     }
                     _ => unreachable!(),
@@ -316,36 +377,5 @@ impl DmaController {
             }
             _ => unimplemented!(),
         }
-    }
-
-    fn pick_highest_priority_chan(&self) -> Option<usize> {
-        fn dma_prio(dpcr: u32, ch: usize) -> u8 {
-            ((dpcr >> (ch * 4)) & 0x7) as u8
-        }
-        fn dma_enabled(dpcr: u32, ch: usize) -> bool {
-            ((dpcr >> (ch * 4 + 3)) & 1) != 0
-        }
-
-        let mut best = None;
-        let mut best_prio = u8::MAX;
-
-        let dpcr = u32::from_le_bytes(self.dpcr.into_bytes());
-        for ch in 0..7 {
-            if !dma_enabled(dpcr, ch) {
-                continue;
-            }
-
-            if !self.channels[ch].chcr.active() {
-                continue;
-            }
-
-            let prio = dma_prio(dpcr, ch);
-            if prio < best_prio {
-                best = Some(ch);
-                best_prio = prio;
-            }
-        }
-
-        best
     }
 }
