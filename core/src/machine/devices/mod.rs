@@ -3,6 +3,7 @@ pub mod dma;
 pub mod gpu;
 pub mod int;
 pub mod joy;
+pub mod mdec;
 pub mod spu;
 pub mod timer;
 

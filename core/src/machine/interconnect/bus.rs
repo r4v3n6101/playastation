@@ -4,14 +4,20 @@ use core::ptr;
 use crate::{
     SystemTime,
     machine::devices::{
-        cdrom::CdRom, dma::DmaController, gpu::Gpu, int::InterruptController, joy::JoyBus,
-        spu::Spu, timer::TimerController,
+        cdrom::CdRom,
+        dma::DmaController,
+        gpu::Gpu,
+        int::InterruptController,
+        joy::JoyBus,
+        mdec::{self, MdecDevice},
+        spu::Spu,
+        timer::TimerController,
     },
 };
 
 use super::{
-    BIOS, BIOS_SIZE, CDROM, DMA_CTRL, GPU, INT_CTRL, JOY_BUS, RAM, RAM_SIZE, Region, SCRATCHPAD,
-    SPU, TIMER_CTRL, region_of,
+    BIOS, BIOS_SIZE, CDROM, DMA_CTRL, GPU, INT_CTRL, JOY_BUS, MDEC, RAM, RAM_SIZE, Region,
+    SCRATCHPAD, SPU, TIMER_CTRL, region_of,
     scheduler::{Event, Scheduler},
 };
 
@@ -29,6 +35,7 @@ pub struct Bus {
     pub timer_ctrl: TimerController,
     pub cdrom: CdRom,
     pub gpu: Gpu,
+    pub mdec: MdecDevice,
     pub joy_bus: JoyBus,
     pub spu: Spu,
 }
@@ -56,6 +63,7 @@ impl Default for Bus {
             timer_ctrl: TimerController::default(),
             cdrom: CdRom::default(),
             gpu: Gpu::default(),
+            mdec: MdecDevice::default(),
             joy_bus: JoyBus::default(),
             spu: Spu::default(),
         }
@@ -210,6 +218,11 @@ impl Bus {
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "gpu read");
                 self.gpu.read_mmio(buf, mmio_addr);
             }
+            Region::Mdec => {
+                let mmio_addr = paddr - MDEC.start;
+                tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "mdec read");
+                mdec::read_mmio(&mut self.mdec, buf, mmio_addr);
+            }
             Region::Spu => {
                 let mmio_addr = paddr - SPU.start;
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "spu read");
@@ -272,6 +285,11 @@ impl Bus {
                 tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "gpu write");
                 self.gpu
                     .write_mmio(&mut self.scheduler, &mut self.int_ctrl, mmio_addr, &value);
+            }
+            Region::Mdec => {
+                let mmio_addr = paddr - MDEC.start;
+                tracing::trace!(mmio_addr=%format_args!("{mmio_addr:#X}"), "mdec write");
+                mdec::write_mmio(&mut self.mdec, mmio_addr, &value);
             }
             Region::Spu => {
                 let mmio_addr = paddr - SPU.start;

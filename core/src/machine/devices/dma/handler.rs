@@ -93,19 +93,29 @@ pub fn do_block(bus: &mut Bus, ch: usize, ram_touched: &mut impl FnMut(u32)) -> 
                     let word = load_direct_ram(&bus.ram, chan.madr);
 
                     match ch {
+                        MDEC_IN => bus.mdec.write_command(word),
                         GPU => bus.gpu.dispatch_gp0(&mut bus.int_ctrl, word),
-                        MDEC_IN | MDEC_OUT | SPU => continue,
+                        MDEC_OUT | SPU => continue,
                         _ => todo!("{ch} {direction:?}"),
                     }
                 }
                 Direction::ToRam => {
-                    let word = match ch {
-                        GPU => bus.gpu.gpuread(),
-                        MDEC_IN | MDEC_OUT => continue,
+                    let (word, offset) = match ch {
+                        MDEC_OUT => bus
+                            .mdec
+                            .dma_out_word()
+                            .expect("MDEC requested a full block"),
+                        GPU => (bus.gpu.gpuread(), 0),
+                        MDEC_IN => continue,
                         _ => todo!("{ch} {direction:?}"),
                     };
 
-                    store_direct_ram(&mut bus.ram, chan.madr, word, ram_touched);
+                    store_direct_ram(
+                        &mut bus.ram,
+                        chan.madr.wrapping_add_signed(offset),
+                        word,
+                        ram_touched,
+                    );
                 }
             }
             chan.madr = chan.madr.wrapping_add_signed(step);
@@ -117,7 +127,7 @@ pub fn do_block(bus: &mut Bus, ch: usize, ram_touched: &mut impl FnMut(u32)) -> 
         chan.madr &= MADR_MASK;
         chan.bcr.set_block_count(blocks_left as u16);
 
-        if blocks_left != 0 && !bus.dma_ctrl.ready(ch) {
+        if blocks_left != 0 && !bus.dma_ctrl.ready(bus, ch) {
             return (duration, false);
         }
     }

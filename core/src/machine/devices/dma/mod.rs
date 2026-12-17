@@ -260,7 +260,7 @@ impl DmaController {
             }
 
             let chan = &bus.dma_ctrl.channels[ch];
-            if !chan.chcr.active() || !bus.dma_ctrl.ready(ch) {
+            if !chan.chcr.active() || !bus.dma_ctrl.ready(bus, ch) {
                 continue;
             }
 
@@ -274,9 +274,15 @@ impl DmaController {
         best
     }
 
-    fn ready(&self, ch: usize) -> bool {
+    fn ready(&self, bus: &Bus, ch: usize) -> bool {
         let chan = &self.channels[ch];
-        !matches!(chan.chcr.sync_mode(), SyncMode::Manual) || chan.chcr.trigger()
+        let words = chan.bcr.decode_word_count() as usize;
+        match (chan.chcr.sync_mode(), ch, chan.chcr.direction()) {
+            (SyncMode::Manual, _, _) => chan.chcr.trigger(),
+            (SyncMode::Request, MDEC_IN, Direction::FromRam) => bus.mdec.dma_in_ready_for(words),
+            (SyncMode::Request, MDEC_OUT, Direction::ToRam) => bus.mdec.dma_out_ready_for(words),
+            _ => true,
+        }
     }
 
     pub(crate) fn read_mmio(&mut self, dest: &mut [u8], maddr: u32) {
